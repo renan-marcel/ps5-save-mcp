@@ -8,14 +8,17 @@ use core::fmt::Write;
 use ps5_mcp_core::buf::{write_json_escaped, StackBuf};
 use ps5_mcp_core::http::HttpWriter;
 use ps5_mcp_core::json::{json_get_bool, json_get_str, unescape_json_str};
-use ps5_mcp_core::mcp::{send_tool_text, McpServerInfo, McpToolHandler};
-use ps5_mcp_runtime::{run_daemon, DaemonConfig, Ps5McpApp};
+use ps5_mcp_core::mcp::{
+    send_streaming_tool_text_fn, send_tool_text, McpServerInfo, McpToolHandler,
+};
+use ps5_mcp_runtime::{run_daemon, DaemonConfig, Ps5McpApp, RuntimeFirmware};
 use ps5_save_core::{
     is_safe_save_dir, is_safe_snapshot_name, DEFAULT_PORT, MCP_INSTRUCTIONS, MCP_TOOLS_JSON,
     VERSION,
 };
 
 const WEB_UI_HTML: &str = include_str!("web_ui.html");
+const MAX_SNAPSHOTS_LIST: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -80,13 +83,13 @@ fn to_cstr<const N: usize>(s: &str, out: &mut [u8; N]) -> bool {
 }
 
 struct SaveApp {
-    fw_buf: StackBuf<64>,
+    fw: RuntimeFirmware,
 }
 
 impl SaveApp {
     const fn new() -> Self {
         Self {
-            fw_buf: StackBuf::new(),
+            fw: RuntimeFirmware::new(),
         }
     }
 }
@@ -135,13 +138,11 @@ impl McpToolHandler for SaveApp {
                     send_tool_text(writer, id_raw, "Snapshot failed (check source_dir exists)", true);
                     return;
                 }
-                let mut out = StackBuf::<384>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"name\":\"{}\",\"files_copied\":{},\"total_bytes\":{}}}",
-                    sname, files, bytes
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"name\":\"")?;
+                    write_json_escaped(out, sname)?;
+                    write!(out, "\",\"files_copied\":{},\"total_bytes\":{}}}", files, bytes)
+                });
             }
             "ps5_save_restore" => {
                 let raw_n = json_get_str(arguments_json, "name").unwrap_or("");
@@ -161,11 +162,17 @@ impl McpToolHandler for SaveApp {
                 }
                 let mut cn = [0u8; 64];
                 let mut ct = [0u8; 224];
-                let _ = to_cstr(sname, &mut cn);
+                if !to_cstr(sname, &mut cn) {
+                    send_tool_text(writer, id_raw, "Snapshot name too long", true);
+                    return;
+                }
                 let tptr = if tdir.is_empty() {
                     core::ptr::null()
                 } else {
-                    let _ = to_cstr(tdir, &mut ct);
+                    if !to_cstr(tdir, &mut ct) {
+                        send_tool_text(writer, id_raw, "target_dir too long", true);
+                        return;
+                    }
                     ct.as_ptr().cast()
                 };
                 let mut files = 0u32;
@@ -174,31 +181,32 @@ impl McpToolHandler for SaveApp {
                     send_tool_text(writer, id_raw, "Restore failed (snapshot not found or write error)", true);
                     return;
                 }
-                let mut out = StackBuf::<256>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"name\":\"{}\",\"files_restored\":{}}}",
-                    sname, files
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"name\":\"")?;
+                    write_json_escaped(out, sname)?;
+                    write!(out, "\",\"files_restored\":{}}}", files)
+                });
             }
             "ps5_save_list" => {
-                let mut items = [Ps5SnapInfo::default(); 16];
-                let n = unsafe { ps5_save_list_snapshots(items.as_mut_ptr(), 16) } as usize;
-                let mut out = StackBuf::<3584>::new();
-                let _ = out.write_str("{\"ok\":true,\"snapshots\":[");
-                for (i, it) in items.iter().take(n).enumerate() {
-                    if i > 0 {
-                        let _ = out.write_str(",");
+                let mut items = [Ps5SnapInfo::default(); MAX_SNAPSHOTS_LIST];
+                let n = unsafe {
+                    ps5_save_list_snapshots(items.as_mut_ptr(), MAX_SNAPSHOTS_LIST as u32)
+                } as usize;
+                let page = &items[..n.min(MAX_SNAPSHOTS_LIST)];
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"snapshots\":[")?;
+                    for (i, it) in page.iter().enumerate() {
+                        if i > 0 {
+                            out.write_str(",")?;
+                        }
+                        out.write_str("{\"name\":\"")?;
+                        write_json_escaped(out, cstr_from_bytes(&it.name))?;
+                        out.write_str("\",\"source\":\"")?;
+                        write_json_escaped(out, cstr_from_bytes(&it.source))?;
+                        write!(out, "\",\"files\":{},\"bytes\":{}}}", it.files, it.bytes)?;
                     }
-                    let _ = out.write_str("{\"name\":\"");
-                    write_json_escaped(&mut out, cstr_from_bytes(&it.name));
-                    let _ = out.write_str("\",\"source\":\"");
-                    write_json_escaped(&mut out, cstr_from_bytes(&it.source));
-                    let _ = write!(out, "\",\"files\":{},\"bytes\":{}}}", it.files, it.bytes);
-                }
-                let _ = out.write_str("]}");
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                    write!(out, "],\"count\":{}}}", page.len())
+                });
             }
             "ps5_save_diff" => {
                 let raw_n = json_get_str(arguments_json, "name").unwrap_or("");
@@ -213,11 +221,17 @@ impl McpToolHandler for SaveApp {
                 }
                 let mut cn = [0u8; 64];
                 let mut ct = [0u8; 224];
-                let _ = to_cstr(sname, &mut cn);
+                if !to_cstr(sname, &mut cn) {
+                    send_tool_text(writer, id_raw, "Snapshot name too long", true);
+                    return;
+                }
                 let tptr = if tdir.is_empty() {
                     core::ptr::null()
                 } else {
-                    let _ = to_cstr(tdir, &mut ct);
+                    if !to_cstr(tdir, &mut ct) {
+                        send_tool_text(writer, id_raw, "target_dir too long", true);
+                        return;
+                    }
                     ct.as_ptr().cast()
                 };
                 let mut diff = Ps5SaveDiff::default();
@@ -226,13 +240,15 @@ impl McpToolHandler for SaveApp {
                     send_tool_text(writer, id_raw, "Diff failed (snapshot not found)", true);
                     return;
                 }
-                let mut out = StackBuf::<384>::new();
-                let _ = write!(
-                    out,
-                    "{{\"ok\":true,\"name\":\"{}\",\"added\":{},\"removed\":{},\"modified\":{},\"unchanged\":{}}}",
-                    sname, diff.added, diff.removed, diff.modified, diff.unchanged
-                );
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"name\":\"")?;
+                    write_json_escaped(out, sname)?;
+                    write!(
+                        out,
+                        "\",\"added\":{},\"removed\":{},\"modified\":{},\"unchanged\":{}}}",
+                        diff.added, diff.removed, diff.modified, diff.unchanged
+                    )
+                });
             }
             "ps5_save_delete" => {
                 let raw_n = json_get_str(arguments_json, "name").unwrap_or("");
@@ -248,14 +264,19 @@ impl McpToolHandler for SaveApp {
                     return;
                 }
                 let mut cn = [0u8; 64];
-                let _ = to_cstr(sname, &mut cn);
+                if !to_cstr(sname, &mut cn) {
+                    send_tool_text(writer, id_raw, "Snapshot name too long", true);
+                    return;
+                }
                 if unsafe { ps5_save_delete_snapshot(cn.as_ptr().cast()) } != 0 {
                     send_tool_text(writer, id_raw, "Snapshot not found", true);
                     return;
                 }
-                let mut out = StackBuf::<256>::new();
-                let _ = write!(out, "{{\"ok\":true,\"name\":\"{}\",\"deleted\":true}}", sname);
-                send_tool_text(writer, id_raw, out.as_str(), false);
+                send_streaming_tool_text_fn(writer, id_raw, false, |out| {
+                    out.write_str("{\"ok\":true,\"name\":\"")?;
+                    write_json_escaped(out, sname)?;
+                    out.write_str("\",\"deleted\":true}")
+                });
             }
             _ => send_tool_text(writer, id_raw, "Unknown tool", true),
         }
@@ -263,14 +284,22 @@ impl McpToolHandler for SaveApp {
 }
 
 impl Ps5McpApp for SaveApp {
+    fn on_start(&mut self, fw: &str) {
+        self.fw.set(fw);
+    }
+
+    fn firmware_str(&self) -> &str {
+        self.fw.as_str()
+    }
+
     fn status_json(&mut self, fw: &str, out: &mut StackBuf<512>) {
-        self.fw_buf.clear();
-        let _ = self.fw_buf.write_str(fw);
-        let _ = out.write_str("{\"ok\":true,\"name\":\"ps5-saved\",\"version\":\"");
-        let _ = out.write_str(VERSION);
-        let _ = out.write_str("\",\"fw\":\"");
-        write_json_escaped(out, fw);
-        let _ = out.write_str("\"}");
+        let _ = (|| -> core::fmt::Result {
+            out.write_str("{\"ok\":true,\"name\":\"ps5-saved\",\"version\":\"")?;
+            write_json_escaped(out, VERSION)?;
+            out.write_str("\",\"fw\":\"")?;
+            write_json_escaped(out, fw)?;
+            out.write_str("\"}")
+        })();
     }
 
     fn web_ui_html(&self) -> Option<&'static str> {
